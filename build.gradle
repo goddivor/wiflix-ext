@@ -1,0 +1,26 @@
+ext {
+    extName = 'Wiflix'
+    extClass = '.Wiflix'
+    themePkg = 'datalifeengine'
+    baseUrl = 'https://flemmix.best'
+    overrideVersionCode = 25
+}
+
+apply from: "$rootDir/common.gradle"
+
+dependencies {
+    implementation(project(':lib:dood-extractor'))
+    implementation(project(':lib:vido-extractor'))
+    implementation(project(':lib:uqload-extractor'))
+    implementation(project(':lib:streamdav-extractor'))
+    implementation(project(':lib:vudeo-extractor'))
+    implementation(project(':lib:streamhidevid-extractor'))
+    implementation(project(':lib:upstream-extractor'))
+    implementation(project(':lib:voe-extractor'))
+    implementation(project(':lib:lulu-extractor'))
+    implementation(project(':lib:savefile-extractor'))
+    implementation(project(':lib:vidhide-extractor'))
+    implementation(project(':lib:filemoon-extractor'))
+    implementation(project(':lib:streamwish-extractor'))
+    implementation(project(':lib:playlist-utils'))
+}
