@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.animeextension.fr.wiflix
 
+import android.util.Log
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
@@ -131,43 +132,88 @@ class Wiflix : DataLifeEngine(
     // ============================ Video Links =============================
     override suspend fun getVideoList(episode: SEpisode): List<Video> {
         val urls = episode.url.split(",").filter { it.isNotBlank() }
+        Log.d(TAG, "getVideoList: ${urls.size} URLs to process")
 
         val list = urls.parallelCatchingFlatMap { url ->
+            Log.d(TAG, "getVideoList: processing url=$url")
             with(url) {
-                when {
-                    // LuluStream
-                    contains("luluvdo.com") || contains("lulustream") ->
-                        LuluExtractor(client, headers).videosFromUrl(this, "Lulu")
-                    // SaveFiles
-                    contains("savefiles.com") ->
-                        try { SavefileExtractor(client, preferences).videosFromUrl(this) } catch (_: Exception) { emptyList() }
-                    // DoodStream / MyVidPlay
-                    contains("dsvplay.com") || contains("myvidplay.com") || contains("doods.pro") ->
-                        DoodExtractor(client).videosFromUrl(this)
-                    // Uqload
-                    contains("uqload") -> UqloadExtractor(client).videosFromUrl(this)
-                    // Voe (uses random domain proxies)
-                    contains("voe.sx") || contains("christopheruntilpoint.com") ||
-                        contains("lancewhosedifficult.com") || contains("lauradaydo.com") ||
-                        contains("walterprettytheir.com") || contains("crystaltreatmenteast.com") ->
-                        VoeExtractor(client, headers).videosFromUrl(this, "Voe")
-                    // FileLions
-                    contains("minochinos.com") || contains("filelions") ->
-                        try { FilemoonExtractor(client).videosFromUrl(this) } catch (_: Exception) { emptyList() }
-                    // Upstream / Up4fun
-                    contains("upstream.to") || contains("up4fun.top") ->
-                        UpstreamExtractor(client).videosFromUrl(this)
-                    // Legacy players
-                    contains("vido.lol") -> VidoExtractor(client).videosFromUrl(this)
-                    contains("vudeo.co") -> VudeoExtractor(client).videosFromUrl(this)
-                    contains("streamvid.net") -> StreamHideVidExtractor(client, headers).videosFromUrl(this)
-                    contains("streamdav.com") -> StreamDavExtractor(client).videosFromUrl(this)
-                    // Skip known dead/unsupported
-                    contains("waaw1.tv") || contains("upns.pro") || contains("upns.live") -> emptyList()
-                    else -> emptyList()
+                try {
+                    val videos = when {
+                        // LuluStream
+                        contains("luluvdo.com") || contains("lulustream") -> {
+                            Log.d(TAG, "getVideoList: using LuluExtractor")
+                            LuluExtractor(client, headers).videosFromUrl(this, "Lulu")
+                        }
+                        // SaveFiles
+                        contains("savefiles.com") -> {
+                            Log.d(TAG, "getVideoList: using SavefileExtractor")
+                            try { SavefileExtractor(client, preferences).videosFromUrl(this) } catch (_: Exception) { emptyList() }
+                        }
+                        // DoodStream / MyVidPlay / PlayMogo
+                        contains("dsvplay.com") || contains("myvidplay.com") || contains("doods.pro") ||
+                            contains("playmogo.com") -> {
+                            Log.d(TAG, "getVideoList: using DoodExtractor")
+                            DoodExtractor(client).videosFromUrl(this)
+                        }
+                        // Uqload
+                        contains("uqload") -> {
+                            Log.d(TAG, "getVideoList: using UqloadExtractor")
+                            UqloadExtractor(client).videosFromUrl(this)
+                        }
+                        // Voe (uses random domain proxies)
+                        contains("voe.sx") || contains("christopheruntilpoint.com") ||
+                            contains("lancewhosedifficult.com") || contains("lauradaydo.com") ||
+                            contains("walterprettytheir.com") || contains("crystaltreatmenteast.com") ||
+                            contains("dianaavoidthey.com") || contains("jefferycontrolmodel.com") -> {
+                            Log.d(TAG, "getVideoList: using VoeExtractor")
+                            VoeExtractor(client, headers).videosFromUrl(this, "Voe")
+                        }
+                        // FileLions
+                        contains("minochinos.com") || contains("filelions") -> {
+                            Log.d(TAG, "getVideoList: using FilemoonExtractor")
+                            try { FilemoonExtractor(client).videosFromUrl(this) } catch (_: Exception) { emptyList() }
+                        }
+                        // Upstream / Up4fun
+                        contains("upstream.to") || contains("up4fun.top") -> {
+                            Log.d(TAG, "getVideoList: using UpstreamExtractor")
+                            UpstreamExtractor(client).videosFromUrl(this)
+                        }
+                        // Legacy players
+                        contains("vido.lol") -> {
+                            Log.d(TAG, "getVideoList: using VidoExtractor")
+                            VidoExtractor(client).videosFromUrl(this)
+                        }
+                        contains("vudeo.co") -> {
+                            Log.d(TAG, "getVideoList: using VudeoExtractor")
+                            VudeoExtractor(client).videosFromUrl(this)
+                        }
+                        contains("streamvid.net") -> {
+                            Log.d(TAG, "getVideoList: using StreamHideVidExtractor")
+                            StreamHideVidExtractor(client, headers).videosFromUrl(this)
+                        }
+                        contains("streamdav.com") -> {
+                            Log.d(TAG, "getVideoList: using StreamDavExtractor")
+                            StreamDavExtractor(client).videosFromUrl(this)
+                        }
+                        // Skip known dead/unsupported
+                        contains("waaw1.tv") || contains("upns.pro") || contains("upns.live") -> {
+                            Log.d(TAG, "getVideoList: skipping dead player")
+                            emptyList()
+                        }
+                        else -> {
+                            Log.w(TAG, "getVideoList: no extractor matched for $url")
+                            emptyList()
+                        }
+                    }
+                    Log.d(TAG, "getVideoList: extracted ${videos.size} videos from $url")
+                    videos
+                } catch (e: Exception) {
+                    Log.e(TAG, "getVideoList: error extracting from $url: ${e.message}", e)
+                    emptyList()
                 }
             }
         }
+        Log.d(TAG, "getVideoList: total videos=${list.size}")
         if (list.isEmpty()) throw Exception("no player found")
         return list
     }
@@ -215,6 +261,7 @@ class Wiflix : DataLifeEngine(
     }
 
     companion object {
+        private const val TAG = "Wiflix"
         private const val PREF_LANG_KEY = "preferred_lang"
         private const val PREF_LANG_DEFAULT = "vf"
         private const val PREF_BASE_URL_KEY = "base_url"
