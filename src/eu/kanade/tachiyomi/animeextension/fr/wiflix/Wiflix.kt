@@ -1,9 +1,9 @@
 package eu.kanade.tachiyomi.animeextension.fr.wiflix
 
-import android.util.Log
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.lib.doodextractor.DoodExtractor
@@ -19,6 +19,7 @@ import eu.kanade.tachiyomi.lib.voeextractor.VoeExtractor
 import eu.kanade.tachiyomi.lib.vudeoextractor.VudeoExtractor
 import eu.kanade.tachiyomi.multisrc.datalifeengine.DataLifeEngine
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.util.asJsoup
 import eu.kanade.tachiyomi.util.parallelCatchingFlatMap
 import extensions.utils.getPreferencesLazy
@@ -72,23 +73,51 @@ class Wiflix : DataLifeEngine(
 
     // ============================== Popular ===============================
 
+    // The site dropped the `div#dle-content` wrapper; listings are now loose `.mov.clearfix` cards.
+    override fun popularAnimeSelector(): String = "div.mov.clearfix"
+
     override fun popularAnimeRequest(page: Int): Request = GET("$baseUrl/serie-en-streaming/page/$page/")
+
+    // ========================= Anime Details ==============================
+    // DataLifeEngine's default parser only sets title/thumbnail/genre.
+    // Override to populate description + ensure genre is picked up.
+    override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+        val response = client.newCall(animeDetailsRequest(anime)).awaitSuccess()
+        val document = response.asJsoup()
+        return SAnime.create().apply {
+            title = anime.title
+            thumbnail_url = anime.thumbnail_url
+            description = document.selectFirst("div.mov-desc span[itemprop=description]")?.text()
+                ?: document.selectFirst("span[itemprop=description]")?.text()
+                ?: document.selectFirst("meta[name=description]")?.attr("content")
+                ?: ""
+            genre = document.select("span[itemprop=genre] a, div.mov-desc span[itemprop=genre] a")
+                .joinToString(", ") { it.text() }
+                .takeIf { it.isNotBlank() }
+                ?: document.select("div.ml-desc a[href*=/xfsearch/genre/]").joinToString(", ") { it.text() }
+            initialized = true
+        }
+    }
 
     // ============================== Episodes ==============================
 
-    private val urlRegex = Regex("""loadVideo\(['"](.+?)['"]\)""")
+    // loadVideo signature can be either `loadVideo('url')` or `loadVideo('url', this)`
+    private val urlRegex = Regex("""loadVideo\(\s*['"]([^'"]+)['"]""")
 
     override fun episodeListSelector(): String = ".hostsblock div[class~=^ep\\d+(vf|vs)$]"
 
     override fun episodeListParse(response: Response): List<SEpisode> {
         val document = response.asJsoup()
-
         val elements = document.select(episodeListSelector())
 
         if (elements.isEmpty()) {
-            val filmUrls = document.select(".tabs-sel.linkstab a[onclick*=loadVideo]").mapNotNull { a ->
+            // Film : les lecteurs sont des <a onclick="loadVideo(...)"> directs.
+            val filmAnchors = document.select(
+                ".tabs-sel.linkstab a[onclick*=loadVideo], .linkstab a[onclick*=loadVideo], .hostsblock a[onclick*=loadVideo]",
+            )
+            val filmUrls = filmAnchors.mapNotNull { a ->
                 urlRegex.find(a.attr("onclick"))?.groupValues?.get(1)
-            }
+            }.distinct()
             if (filmUrls.isEmpty()) return emptyList()
 
             return listOf(
@@ -101,27 +130,39 @@ class Wiflix : DataLifeEngine(
             )
         }
 
-        val prefLang = preferences.getString(PREF_LANG_KEY, PREF_LANG_DEFAULT)!!
+        // Collecter TOUTES les URLs disponibles (VF + VOSTFR) groupées par numéro d'épisode.
+        // La langue préférée ne filtre PAS le scraping ; elle est appliquée au playback.
+        val byEpisode = linkedMapOf<Int, MutableMap<String, MutableList<String>>>()
 
-        val episodes = elements.mapNotNull { element ->
+        elements.forEach { element ->
             val urls = element.select("a[onclick*=loadVideo]").mapNotNull { a ->
                 urlRegex.find(a.attr("onclick"))?.groupValues?.get(1)
             }
-            if (urls.isEmpty()) return@mapNotNull null
-
+            if (urls.isEmpty()) return@forEach
             val className = element.className()
-            val digits = className.filter { it.isDigit() }
-            val epNum = if (digits.isNotEmpty()) digits.toFloat() else 1f
-            val isVf = className.contains("vf")
-            val lang = if (isVf) "vf" else "vostfr"
+            val epNum = className.filter { it.isDigit() }.toIntOrNull() ?: return@forEach
+            val lang = if (className.contains("vf")) "vf" else "vostfr"
+            byEpisode.getOrPut(epNum) { mutableMapOf() }
+                .getOrPut(lang) { mutableListOf() }
+                .addAll(urls)
+        }
 
-            if (lang != prefLang) return@mapNotNull null
-
+        val episodes = byEpisode.map { (epNum, langMap) ->
+            val vfUrls = langMap["vf"].orEmpty()
+            val vostfrUrls = langMap["vostfr"].orEmpty()
+            val encodedUrls = buildList {
+                vfUrls.forEach { add("vf#$it") }
+                vostfrUrls.forEach { add("vostfr#$it") }
+            }.joinToString(",")
+            val scanLabel = listOfNotNull(
+                "VF".takeIf { vfUrls.isNotEmpty() },
+                "VOSTFR".takeIf { vostfrUrls.isNotEmpty() },
+            ).joinToString(", ")
             SEpisode.create().apply {
-                episode_number = epNum
-                name = "Episode ${epNum.toInt()}"
-                scanlator = if (isVf) "VF" else "VOSTFR"
-                url = urls.joinToString(",")
+                episode_number = epNum.toFloat()
+                name = "Episode $epNum"
+                scanlator = scanLabel
+                url = encodedUrls
             }
         }
         return episodes.sort()
@@ -131,89 +172,73 @@ class Wiflix : DataLifeEngine(
 
     // ============================ Video Links =============================
     override suspend fun getVideoList(episode: SEpisode): List<Video> {
-        val urls = episode.url.split(",").filter { it.isNotBlank() }
-        Log.d(TAG, "getVideoList: ${urls.size} URLs to process")
+        val prefLang = preferences.getString(PREF_LANG_KEY, PREF_LANG_DEFAULT)!!
 
+        // episode.url formats :
+        // - series : "vf#url,vf#url,vostfr#url"
+        // - film   : "url,url" (pas de préfixe)
+        data class Entry(val lang: String?, val url: String)
+        val allEntries = episode.url.split(",").filter { it.isNotBlank() }.map { item ->
+            if (item.contains("#") && (item.startsWith("vf#") || item.startsWith("vostfr#"))) {
+                val (lang, u) = item.split("#", limit = 2)
+                Entry(lang, u)
+            } else {
+                Entry(null, item)
+            }
+        }
+
+        val hasLangTag = allEntries.any { it.lang != null }
+        val selectedEntries = if (hasLangTag) {
+            val preferred = allEntries.filter { it.lang == prefLang }
+            if (preferred.isNotEmpty()) {
+                preferred
+            } else allEntries.filter { it.lang != null }
+        } else {
+            allEntries
+        }
+
+        val urls = selectedEntries.map { it.url }
         val list = urls.parallelCatchingFlatMap { url ->
-            Log.d(TAG, "getVideoList: processing url=$url")
             with(url) {
                 try {
-                    val videos = when {
-                        // LuluStream
-                        contains("luluvdo.com") || contains("lulustream") -> {
-                            Log.d(TAG, "getVideoList: using LuluExtractor")
+                    when {
+                        contains("luluvdo.com") || contains("lulustream") ->
                             LuluExtractor(client, headers).videosFromUrl(this, "Lulu")
-                        }
-                        // SaveFiles
-                        contains("savefiles.com") -> {
-                            Log.d(TAG, "getVideoList: using SavefileExtractor")
+                        contains("savefiles.com") ->
                             try { SavefileExtractor(client, preferences).videosFromUrl(this) } catch (_: Exception) { emptyList() }
-                        }
-                        // DoodStream / MyVidPlay / PlayMogo
                         contains("dsvplay.com") || contains("myvidplay.com") || contains("doods.pro") ||
-                            contains("playmogo.com") -> {
-                            Log.d(TAG, "getVideoList: using DoodExtractor")
+                            contains("playmogo.com") ->
                             DoodExtractor(client).videosFromUrl(this)
-                        }
-                        // Uqload
-                        contains("uqload") -> {
-                            Log.d(TAG, "getVideoList: using UqloadExtractor")
+                        contains("uqload") ->
                             UqloadExtractor(client).videosFromUrl(this)
-                        }
-                        // Voe (uses random domain proxies)
                         contains("voe.sx") || contains("christopheruntilpoint.com") ||
                             contains("lancewhosedifficult.com") || contains("lauradaydo.com") ||
                             contains("walterprettytheir.com") || contains("crystaltreatmenteast.com") ||
-                            contains("dianaavoidthey.com") || contains("jefferycontrolmodel.com") -> {
-                            Log.d(TAG, "getVideoList: using VoeExtractor")
+                            contains("dianaavoidthey.com") || contains("jefferycontrolmodel.com") ->
                             VoeExtractor(client, headers).videosFromUrl(this, "Voe")
-                        }
-                        // FileLions
-                        contains("minochinos.com") || contains("filelions") -> {
-                            Log.d(TAG, "getVideoList: using FilemoonExtractor")
+                        contains("minochinos.com") || contains("filelions") ->
                             try { FilemoonExtractor(client).videosFromUrl(this) } catch (_: Exception) { emptyList() }
-                        }
-                        // Upstream / Up4fun
-                        contains("upstream.to") || contains("up4fun.top") -> {
-                            Log.d(TAG, "getVideoList: using UpstreamExtractor")
+                        contains("upstream.to") || contains("up4fun.top") ->
                             UpstreamExtractor(client).videosFromUrl(this)
-                        }
-                        // Legacy players
-                        contains("vido.lol") -> {
-                            Log.d(TAG, "getVideoList: using VidoExtractor")
+                        contains("vido.lol") ->
                             VidoExtractor(client).videosFromUrl(this)
-                        }
-                        contains("vudeo.co") -> {
-                            Log.d(TAG, "getVideoList: using VudeoExtractor")
+                        contains("vudeo.co") ->
                             VudeoExtractor(client).videosFromUrl(this)
-                        }
-                        contains("streamvid.net") -> {
-                            Log.d(TAG, "getVideoList: using StreamHideVidExtractor")
+                        contains("streamvid.net") ->
                             StreamHideVidExtractor(client, headers).videosFromUrl(this)
-                        }
-                        contains("streamdav.com") -> {
-                            Log.d(TAG, "getVideoList: using StreamDavExtractor")
+                        contains("streamdav.com") ->
                             StreamDavExtractor(client).videosFromUrl(this)
-                        }
-                        // Skip known dead/unsupported
-                        contains("waaw1.tv") || contains("upns.pro") || contains("upns.live") -> {
-                            Log.d(TAG, "getVideoList: skipping dead player")
+                        // Skip known dead/unsupported (they inject ad-only playlists)
+                        contains("waaw1.tv") || contains("upns.pro") || contains("upns.live") ||
+                            contains("hgcloud.to") || contains("flemmix.upns") ->
                             emptyList()
-                        }
-                        else -> {
-                            Log.w(TAG, "getVideoList: no extractor matched for $url")
-                            emptyList()
-                        }
+                        else -> emptyList()
                     }
-                    Log.d(TAG, "getVideoList: extracted ${videos.size} videos from $url")
-                    videos
-                } catch (e: Exception) {
-                    Log.e(TAG, "getVideoList: error extracting from $url: ${e.message}", e)
+                } catch (_: Exception) {
                     emptyList()
                 }
             }
         }
-        Log.d(TAG, "getVideoList: total videos=${list.size}")
         if (list.isEmpty()) throw Exception("no player found")
         return list
     }
@@ -261,7 +286,6 @@ class Wiflix : DataLifeEngine(
     }
 
     companion object {
-        private const val TAG = "Wiflix"
         private const val PREF_LANG_KEY = "preferred_lang"
         private const val PREF_LANG_DEFAULT = "vf"
         private const val PREF_BASE_URL_KEY = "base_url"
